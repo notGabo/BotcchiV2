@@ -31,3 +31,5 @@ data/*
 
 src.md
 main.md
+
+.cache
