@@ -24,8 +24,41 @@ class SpotifyHandler:
             return match.group(1), match.group(2)
         return None, None
 
-    def get_tracks(self, url: str) -> list[str]:
-        """Obtiene la lista de términos de búsqueda ("Título Artista") para YouTube."""
+    @staticmethod
+    def _format_duration(duration_ms) -> str:
+        seconds = int((duration_ms or 0) // 1000)
+        mins, secs = divmod(seconds, 60)
+        return f"{mins}:{secs:02d}"
+
+    def _build_entry(self, track: dict, fallback_cover: str = "") -> dict | None:
+        """Convierte un track de Spotify en {'source': búsqueda para YouTube, 'info': metadatos}.
+
+        Los metadatos (título, artista, duración, portada) vienen de Spotify, así que encolar
+        no necesita ninguna consulta a YouTube: la búsqueda real se hace al reproducir.
+        """
+        name = track.get('name')
+        if not name:
+            return None
+
+        artists = ", ".join([artist['name'] for artist in track.get('artists', []) if 'name' in artist])
+        images = (track.get('album') or {}).get('images') or []
+        cover = images[0]['url'] if images else fallback_cover
+
+        return {
+            'source': f"{name} {artists} topic",
+            'info': {
+                'url': '',
+                'webpage_url': '',
+                'title': name,
+                'thumbnail': cover,
+                'duration_str': self._format_duration(track.get('duration_ms')),
+                'uploader': artists or 'Desconocido',
+                'http_headers': {},
+            },
+        }
+
+    def get_track_entries(self, url: str) -> list[dict]:
+        """Obtiene las canciones de un track/playlist/álbum de Spotify con sus metadatos."""
         if not self.sp:
             print("[SpotifyHandler] Error: SPOTIFY_CLIENT_ID o SPOTIFY_CLIENT_SECRET no configurados.")
             return []
@@ -35,13 +68,13 @@ class SpotifyHandler:
             print(f"[SpotifyHandler] No se pudo obtener el ID válido desde la URL: {url}")
             return []
 
-        search_queries = []
+        entries = []
         try:
             if item_type == "track":
                 track = self.sp.track(item_id)
-                if track and 'name' in track:
-                    artists = ", ".join([artist['name'] for artist in track.get('artists', []) if 'name' in artist])
-                    search_queries.append(f"{track['name']} {artists} topic")
+                entry = self._build_entry(track) if track else None
+                if entry:
+                    entries.append(entry)
 
             elif item_type == "playlist":
                 results = self.sp.playlist_items(item_id)
@@ -51,20 +84,42 @@ class SpotifyHandler:
                             continue
                         track = item.get('track')
                         if track and track.get('name') and track.get('type') == 'track':
-                            artists = ", ".join([artist['name'] for artist in track.get('artists', []) if 'name' in artist])
-                            search_queries.append(f"{track['name']} {artists} topic")
+                            entry = self._build_entry(track)
+                            if entry:
+                                entries.append(entry)
                     results = self.sp.next(results) if results.get('next') else None
 
             elif item_type == "album":
+                album_cover = ""
+                try:
+                    images = self.sp.album(item_id).get('images') or []
+                    album_cover = images[0]['url'] if images else ""
+                except Exception:
+                    pass
+
                 results = self.sp.album_tracks(item_id)
                 while results:
                     for item in results.get('items', []):
                         if item and item.get('name'):
-                            artists = ", ".join([artist['name'] for artist in item.get('artists', []) if 'name' in artist])
-                            search_queries.append(f"{item['name']} {artists} topic")
+                            entry = self._build_entry(item, fallback_cover=album_cover)
+                            if entry:
+                                entries.append(entry)
                     results = self.sp.next(results) if results.get('next') else None
 
+        except spotipy.SpotifyException as exc:
+            print(f"[SpotifyHandler] Error consultando Spotify API ({item_type} ID: {item_id}): {exc}")
+            if exc.http_status in (403, 404):
+                raise RuntimeError(
+                    "Spotify no permite leer este contenido desde la API (error "
+                    f"{exc.http_status}). Pasa con playlists generadas por Spotify (Daily Mix, "
+                    "Descubrimiento semanal, Radar de novedades, etc.) y con playlists privadas. "
+                    "Copia las canciones a una playlist pública tuya y usa ese enlace."
+                ) from exc
         except Exception as exc:
             print(f"[SpotifyHandler] Error consultando Spotify API ({item_type} ID: {item_id}): {exc}")
 
-        return search_queries
+        return entries
+
+    def get_tracks(self, url: str) -> list[str]:
+        """Obtiene la lista de términos de búsqueda ("Título Artista topic") para YouTube."""
+        return [entry['source'] for entry in self.get_track_entries(url)]

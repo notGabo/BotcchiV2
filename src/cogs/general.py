@@ -26,9 +26,10 @@ class General(commands.Cog):
             "🔹move [origen] [destino]": "Reordena una canción dentro de la cola de reproducción.",
             "🔹stop": "Detiene la música, limpia la cola y desconecta al bot del canal de voz.",
             "🔹clear": "Limpia la cola de reproducción en caso de problemas.",
+            "🔹resume": "Reanuda la cola si se detuvo (por ejemplo, tras un bloqueo temporal de YouTube).",
             "🔹queue": "Muestra la cola de reproducción con paginación por emojis.",
             "🔹np": "Muestra la canción que se está reproduciendo actualmente.",
-            "🔹lyrics": "[WIP] Muestra la letra de la canción en reproducción."
+            "🔹lyrics": "Muestra la letra de la canción en reproducción."
         }
         for cmd, desc in cmds.items():
             embed.add_field(name=cmd, value=desc, inline=False)

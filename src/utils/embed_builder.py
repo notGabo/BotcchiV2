@@ -6,7 +6,9 @@ class EmbedBuilder:
     def now_playing(info: dict, requester_name: str) -> discord.Embed:
         embed = discord.Embed(
             title="Reproduciendo",
-            description=f"[{info['title']}]({info['webpage_url']})",
+            description=(
+                f"[{info['title']}]({info['webpage_url']})" if info.get('webpage_url') else info['title']
+            ),
             color=discord.Color.random()
         )
         if info.get('thumbnail'):

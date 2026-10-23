@@ -1,20 +1,24 @@
 import discord
 from discord.ext import commands
-import os
 from math import ceil
-from src.config import BOT_SERVIDORES_MANTENER_CONECTADO
-from src.services.yt_handler import YTDLSource
+from src.config import BOT_PREFIX, BOT_SERVIDORES_MANTENER_CONECTADO
+from src.services.yt_handler import YTDLSource, YTRateLimitError
 from src.services.spotify_handler import SpotifyHandler
 from src.services.lyrics_handler import LyricsHandler
 from src.utils.embed_builder import EmbedBuilder
 import asyncio
+
+# Tras este número de canciones seguidas que fallan, se detiene la reproducción automática
+# (cada fallo es un request más a YouTube; seguir avanzando por la cola solo empeora un bloqueo).
+MAX_CONSECUTIVE_FAILURES = 3
 
 
 class MusicState:
     def __init__(self):
         self.queue = []
         self.current = None
-        self.loading = False
+        self.lock = asyncio.Lock()
+        self.consecutive_failures = 0
 
 
 FFMPEG_OPTIONS = {
@@ -34,90 +38,54 @@ class Music(commands.Cog):
         return guild_id in BOT_SERVIDORES_MANTENER_CONECTADO
 
     def is_youtube_playlist_url(self, url):
-        return "list=" in url or "playlist" in url
+        # Solo URLs: una búsqueda como "playlist de rock" no debe tratarse como playlist.
+        if not url.startswith(("http://", "https://")):
+            return False
+        return "list=" in url or "/playlist" in url
 
     async def resolve_inputs(self, source):
+        """Devuelve [{'source', 'info'}] sin consultar YouTube canción por canción."""
         if self.spotify.is_spotify_url(source):
-            return self.spotify.get_tracks(source)
+            return await asyncio.to_thread(self.spotify.get_track_entries, source)
         if self.is_youtube_playlist_url(source):
             return await YTDLSource.extract_playlist(source)
-        return [source]
 
-    async def enqueue_resolved_tracks(self, ctx, tracks, status_title, status_message):
-        if not tracks:
+        info = await YTDLSource.extract_info(source)
+        return [{'source': source, 'info': info}]
+
+    def build_item(self, ctx, info, source):
+        return {'info': info, 'requester': ctx.author.name, 'source': source, 'retry_count': 0}
+
+    async def enqueue_resolved_tracks(self, ctx, entries):
+        if not entries:
             raise RuntimeError("No se encontraron canciones válidas en la fuente proporcionada.")
 
-        status_msg = await ctx.send(embed=EmbedBuilder.info(status_title, status_message))
         state = self.get_state(ctx.guild.id)
         had_queue_items = bool(state.current or state.queue)
-        total_tracks = len(tracks)
-        state.loading = True
+        total = len(entries)
 
-        try:
-            first_track = tracks[0]
-            first_info = None
-            try:
-                first_info = await YTDLSource.extract_info(first_track)
-                state.queue.append({'info': first_info, 'requester': ctx.author.name, 'source': first_track, 'retry_count': 0})
-                if not ctx.voice_client.is_playing() and not state.current:
-                    await self.play_next(ctx)
-            except Exception as exc:
-                print(f"[Music] Error al procesar primera canción: {exc}")
+        for entry in entries:
+            state.queue.append(self.build_item(ctx, entry['info'], entry['source']))
 
-            if total_tracks == 1 and first_info is None:
-                raise RuntimeError("No se pudo obtener la canción solicitada.")
-
-            if total_tracks > 1:
-                await status_msg.edit(
-                    embed=EmbedBuilder.info(
-                        "Procesando contenido",
-                        f"Procesando {total_tracks - 1} canciones restantes..."
-                    )
+        if had_queue_items or total > 1:
+            suffix = "canción" if total == 1 else "canciones"
+            await ctx.send(
+                embed=EmbedBuilder.info(
+                    "Cola actualizada",
+                    f"Se añadieron exitosamente **{total}** {suffix} a la cola."
                 )
+            )
 
-                semaphore = asyncio.Semaphore(5)
-
-                async def fetch_track(track):
-                    async with semaphore:
-                        try:
-                            info = await YTDLSource.extract_info(track)
-                            return {'info': info, 'requester': ctx.author.name, 'source': track, 'retry_count': 0}
-                        except Exception as exc:
-                            print(f"[Music] Error procesando canción en lote ({track}): {exc}")
-                            return None
-
-                results = await asyncio.gather(*(fetch_track(t) for t in tracks[1:]))
-                valid_items = [item for item in results if item is not None]
-                state.queue.extend(valid_items)
-
-                if first_info is None and not valid_items:
-                    raise RuntimeError("No se pudo obtener ninguna canción válida de la fuente proporcionada.")
-
-                added_count = len(valid_items) + (1 if first_info is not None else 0)
-            else:
-                added_count = 1 if first_info is not None else 0
-
-            if had_queue_items:
-                suffix = "canción" if added_count == 1 else "canciones"
-                await status_msg.edit(
-                    embed=EmbedBuilder.info(
-                        "Cola actualizada",
-                        f"Se añadieron exitosamente **{added_count}** {suffix} más a la cola."
-                    )
-                )
-            else:
-                try:
-                    await status_msg.delete()
-                except Exception:
-                    pass
-
-        finally:
-            state.loading = False
+        if not ctx.voice_client.is_playing() and not state.current:
+            await self.play_next(ctx)
 
     def get_state(self, guild_id):
         if guild_id not in self.states:
             self.states[guild_id] = MusicState()
         return self.states[guild_id]
+
+    def schedule_next(self, ctx):
+        asyncio.run_coroutine_threadsafe(self.play_next(ctx, announce=False), self.bot.loop)
 
     def build_queue_embed(self, state, page: int = 1, per_page: int = 8):
         queue_list = state.queue
@@ -219,68 +187,98 @@ class Music(commands.Cog):
     async def play_next(self, ctx, announce: bool = True):
         state = self.get_state(ctx.guild.id)
 
-        # 1. Validar que el bot siga efectivamente conectado al canal de voz
-        if not ctx.voice_client or not ctx.voice_client.is_connected():
-            state.current = None
-            return
+        # El lock evita que dos llamadas simultáneas descarguen/reproduzcan a la vez.
+        async with state.lock:
+            # 1. Validar que el bot siga efectivamente conectado al canal de voz
+            if not ctx.voice_client or not ctx.voice_client.is_connected():
+                state.current = None
+                return
 
-        if state.loading and not state.queue:
-            return
+            # 2. Evitar dobles reproducciones simultáneas por condiciones de carrera
+            if ctx.voice_client.is_playing():
+                return
 
-        # 2. Evitar dobles reproducciones simultáneas por condiciones de carrera
-        if ctx.voice_client.is_playing():
-            return
+            if state.queue:
+                state.current = state.queue.pop(0)
+                await self.play_current_item(ctx, state.current, announce=announce)
+            else:
+                state.current = None
+                if ctx.voice_client and ctx.voice_client.is_connected() and not self.should_keep_connected(ctx.guild.id):
+                    await ctx.voice_client.disconnect()
 
-        if state.queue:
-            state.current = state.queue.pop(0)
-            await self.play_current_item(ctx, state.current, announce=announce)
+    async def handle_playback_failure(self, ctx, item, exc):
+        """Informa el fallo de una canción y salta a la siguiente, con un tope de fallos seguidos."""
+        state = self.get_state(ctx.guild.id)
+        state.consecutive_failures += 1
+
+        raw_error = str(exc.__cause__ or exc)
+        print(f"[Music] No se pudo crear la fuente de audio: {raw_error}")
+
+        failed_title = item['info'].get('title', 'Desconocido')
+        if "403" in raw_error or "Forbidden" in raw_error:
+            description = (
+                f"No se pudo reproducir **{failed_title}**.\n\n"
+                f"Detalle técnico: el servicio remoto devolvió **HTTP 403 Forbidden** al intentar obtener el audio."
+            )
         else:
+            detail = raw_error.replace("`", "'")[:300]
+            description = f"No se pudo reproducir **{failed_title}**.\n\n**Detalle:** `{detail}`"
+
+        if state.consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
             state.current = None
-            if ctx.voice_client and ctx.voice_client.is_connected() and not self.should_keep_connected(ctx.guild.id):
-                await ctx.voice_client.disconnect()
+            state.consecutive_failures = 0
+            description += (
+                f"\n\nFallaron {MAX_CONSECUTIVE_FAILURES} canciones seguidas, así que detuve la reproducción "
+                f"automática para no saturar a YouTube. La cola se conservó: usa `{BOT_PREFIX}resume` para continuar."
+            )
+            await ctx.send(embed=EmbedBuilder.error(description))
+            return
+
+        await ctx.send(embed=EmbedBuilder.error(description))
+        self.schedule_next(ctx)
 
     async def play_current_item(self, ctx, item, announce: bool = True):
-        source = item['info'].get('webpage_url') or item.get('source') or item['info'].get('url')
+        state = self.get_state(ctx.guild.id)
+
+        source = item['info'].get('webpage_url') or item.get('source')
         if not source:
             print("[Music] No se encontró una fuente válida para reproducir.")
-            asyncio.run_coroutine_threadsafe(self.play_next(ctx, announce=False), self.bot.loop)
+            self.schedule_next(ctx)
             return
 
-        if item.get('file_path'):
-            try:
-                os.remove(item['file_path'])
-            except OSError:
-                pass
+        YTDLSource.cleanup_file(item.pop('file_path', None))
 
+        # Un único request a YouTube por canción: resolver + descargar en una sola llamada.
         try:
-            item['file_path'] = await YTDLSource.download_audio_file(source)
-            audio_source = discord.FFmpegPCMAudio(item['file_path'], options=FFMPEG_OPTIONS['options'])
-        except Exception as exc:
-            error_message = str(exc)
-            print(f"[Music] No se pudo crear la fuente de audio: {error_message}")
-
-            if "403" in error_message or "Forbidden" in error_message:
-                failed_title = item['info'].get('title', 'Desconocido')
-                await ctx.send(
-                    embed=EmbedBuilder.error(
-                        f"No se pudo reproducir **{failed_title}**.\n\n"
-                        f"Detalle técnico: el servicio remoto devolvió **HTTP 403 Forbidden** al intentar obtener el audio."
-                    )
+            fresh_info, file_path = await YTDLSource.fetch_audio(source, fallback_query=item.get('source'))
+        except YTRateLimitError as exc:
+            # No se avanza por la cola: cada intento extra alarga el bloqueo.
+            # La canción vuelve al frente para reintentarla con `resume`.
+            state.queue.insert(0, item)
+            state.current = None
+            state.consecutive_failures = 0
+            await ctx.send(
+                embed=EmbedBuilder.error(
+                    f"{exc}\n\nLa cola se conservó ({len(state.queue)} en espera). "
+                    f"Cuando pase el bloqueo usa `{BOT_PREFIX}resume` para continuar."
                 )
-
-            asyncio.run_coroutine_threadsafe(self.play_next(ctx, announce=False), self.bot.loop)
+            )
+            return
+        except Exception as exc:
+            await self.handle_playback_failure(ctx, item, exc)
             return
 
-        def cleanup_current_file():
-            file_path = item.pop('file_path', None)
-            if file_path:
-                try:
-                    os.remove(file_path)
-                except OSError:
-                    pass
+        item['file_path'] = file_path
+        item['info'] = {**item['info'], **{key: value for key, value in fresh_info.items() if value}}
+
+        # El bot pudo ser desconectado (--stop) mientras se descargaba el audio.
+        if not ctx.voice_client or not ctx.voice_client.is_connected():
+            YTDLSource.cleanup_file(item.pop('file_path', None))
+            state.current = None
+            return
 
         def after_playing(error):
-            cleanup_current_file()
+            YTDLSource.cleanup_file(item.pop('file_path', None))
 
             if error:
                 print(f"[Music] Error en reproducción de FFmpeg: {error}")
@@ -288,30 +286,28 @@ class Music(commands.Cog):
                 retry_count = item.get('retry_count', 0)
                 if retry_count < 1:
                     item['retry_count'] = retry_count + 1
-
-                    async def retry_current():
-                        try:
-                            retry_source = item['info'].get('webpage_url') or source
-                            if retry_source:
-                                item['info'] = await YTDLSource.extract_info(retry_source)
-                                await self.play_current_item(ctx, item, announce=False)
-                                return
-                        except Exception as retry_exc:
-                            print(f"[Music] Reintento de reproducción falló: {retry_exc}")
-
-                        await self.play_next(ctx, announce=False)
-
-                    asyncio.run_coroutine_threadsafe(retry_current(), self.bot.loop)
+                    asyncio.run_coroutine_threadsafe(
+                        self.play_current_item(ctx, item, announce=False), self.bot.loop
+                    )
                     return
 
-            asyncio.run_coroutine_threadsafe(self.play_next(ctx, announce=False), self.bot.loop)
+            self.schedule_next(ctx)
 
-        ctx.voice_client.play(audio_source, after=after_playing)
+        try:
+            audio_source = discord.FFmpegPCMAudio(file_path, options=FFMPEG_OPTIONS['options'])
+            ctx.voice_client.play(audio_source, after=after_playing)
+        except Exception as exc:
+            YTDLSource.cleanup_file(item.pop('file_path', None))
+            await self.handle_playback_failure(ctx, item, exc)
+            return
+
+        state.consecutive_failures = 0
 
         if announce:
-            embed = EmbedBuilder.now_playing(item['info'], item['requester'])
-            content_text = (f"Se está reproduciendo: {item['info']['title']} - "
-                            f"{item['info']['uploader']} ({item['info']['duration_str']})")
+            info = item['info']
+            embed = EmbedBuilder.now_playing(info, item['requester'])
+            content_text = (f"Se está reproduciendo: {info.get('title', 'Desconocido')} - "
+                            f"{info.get('uploader', 'Desconocido')} ({info.get('duration_str', '0:00')})")
             await ctx.send(content=content_text, embed=embed)
 
     @commands.command(name="play", aliases=["p"])
@@ -322,22 +318,18 @@ class Music(commands.Cog):
         if not ctx.voice_client:
             await ctx.author.voice.channel.connect()
 
+        query = query.strip()
+
         try:
             async with ctx.typing():
                 if self.spotify.is_spotify_url(query) or self.is_youtube_playlist_url(query):
-                    tracks = await self.resolve_inputs(query)
-                    await self.enqueue_resolved_tracks(
-                        ctx,
-                        tracks,
-                        "Cargando contenido",
-                        "Obteniendo las canciones de la fuente proporcionada..."
-                    )
+                    entries = await self.resolve_inputs(query)
+                    await self.enqueue_resolved_tracks(ctx, entries)
                     return
 
                 info = await YTDLSource.extract_info(query)
                 state = self.get_state(ctx.guild.id)
-                item = {'info': info, 'requester': ctx.author.name, 'source': query, 'retry_count': 0}
-                state.queue.append(item)
+                state.queue.append(self.build_item(ctx, info, query))
 
                 if not ctx.voice_client.is_playing() and not state.current:
                     await self.play_next(ctx)
@@ -351,7 +343,6 @@ class Music(commands.Cog):
         except Exception as exc:
             await ctx.send(embed=EmbedBuilder.error(f"Error al reproducir la canción: {exc}"))
 
-
     @commands.command(name="playlist")
     async def playlist(self, ctx, url: str):
         if not ctx.author.voice:
@@ -362,18 +353,30 @@ class Music(commands.Cog):
 
         try:
             async with ctx.typing():
-                tracks = await self.resolve_inputs(url)
-                await self.enqueue_resolved_tracks(
-                    ctx,
-                    tracks,
-                    "Cargando Playlist",
-                    "Obteniendo la lista de canciones..."
-                )
+                entries = await self.resolve_inputs(url)
+                await self.enqueue_resolved_tracks(ctx, entries)
 
         except RuntimeError as exc:
             await ctx.send(embed=EmbedBuilder.error(str(exc)))
         except Exception as exc:
             await ctx.send(embed=EmbedBuilder.error(f"Error al cargar la playlist: {exc}"))
+
+    @commands.command(name="resume", aliases=["retry"])
+    async def resume(self, ctx):
+        """Reanuda la cola si se detuvo (rate limit de YouTube o fallos seguidos)."""
+        state = self.get_state(ctx.guild.id)
+
+        if not ctx.voice_client or not ctx.voice_client.is_connected():
+            return await ctx.send(embed=EmbedBuilder.error("No estoy conectado a un canal de voz."))
+
+        if ctx.voice_client.is_playing():
+            return await ctx.send(embed=EmbedBuilder.error("Ya se está reproduciendo una canción."))
+
+        if not state.queue:
+            return await ctx.send(embed=EmbedBuilder.error("No hay canciones en la cola."))
+
+        async with ctx.typing():
+            await self.play_next(ctx)
 
     @commands.command(name="skip")
     async def skip(self, ctx, index: int = None):
@@ -446,6 +449,7 @@ class Music(commands.Cog):
             state = self.get_state(ctx.guild.id)
             state.queue.clear()
             state.current = None
+            state.consecutive_failures = 0
             await ctx.voice_client.disconnect()
             await ctx.send(embed=EmbedBuilder.info("Desconectado", "Bot desconectado del canal de voz."))
 
@@ -458,7 +462,7 @@ class Music(commands.Cog):
     @commands.command(name="queue", aliases=["q"])
     async def queue(self, ctx):
         state = self.get_state(ctx.guild.id)
-        
+
         if not state.current and not state.queue:
             return await ctx.send(
                 embed=EmbedBuilder.info("Cola de reproducción", "No hay ninguna canción reproduciéndose ni en la cola.")
@@ -478,7 +482,7 @@ class Music(commands.Cog):
     @commands.command(name="lyrics")
     async def lyrics(self, ctx, *, query: str = None):
         state = self.get_state(ctx.guild.id)
-        
+
         # 1. Determinar el término de búsqueda
         search_query = query
         if not search_query:
