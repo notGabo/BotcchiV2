@@ -1,6 +1,12 @@
 import requests
 import json
 import re
+from os import getenv
+from dotenv import load_dotenv
+
+load_dotenv()
+
+LETRAS_USER_AGENT = getenv("LETRAS_USER_AGENT")
 
 endpointBusqueda = "https://solr.sscdn.co/letras/m1/?q={}&wt=json&rows=10"
 
@@ -67,14 +73,22 @@ def GenerarObjetoCancion(artista, cancion):
 
 def GenerarLinkCancion(objeto):
     if objeto.get('url', False):
-        url_artist = objeto["art"].replace(" ", "-").lower()
+        url_artist = objeto.get('dns') or objeto["art"].replace(" ", "-").lower()
         print(f"Generated URL: https://www.letras.com/{url_artist}/{objeto['url']}/")
         return f"https://www.letras.com/{url_artist}/{objeto['url']}/"
     return None
 
 def GenerarLetraCancion(link):
     try:
-        respuesta = requests.get(link, timeout=10)
+        if not LETRAS_USER_AGENT:
+            raise ValueError("LETRAS_USER_AGENT no está configurado en el archivo .env.")
+        headers = {
+            "User-Agent": LETRAS_USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9,es;q=0.8",
+            "Referer": "https://www.letras.com/",
+        }
+        respuesta = requests.get(link, headers=headers, timeout=10)
         if respuesta.status_code != 200:
             raise Exception(f"Error en la solicitud: {respuesta.status_code}")
         patron = r'<div class="lyric-original">(.*?)</div>'

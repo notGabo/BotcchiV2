@@ -8,19 +8,26 @@ class Cancion:
             uploadercancion: str,
             thumbnail: str,
             urlcancion: str,
-            urlytdlp: str,
+            ruta_audio: str,
             duration: int,
             requester: str,
+            directorio_temporal,
             loop: bool = False,
     ):
         self.nombrecancion = nombrecancion
         self.uploadercancion = uploadercancion
         self.thumbnail = thumbnail
-        self.urlffmpeg = urlytdlp
+        self.ruta_audio = ruta_audio
         self.urlcancion = urlcancion
         self.duration = duration
         self.requester = requester
+        self.directorio_temporal = directorio_temporal
         self.loop = loop
+
+    def cleanup(self):
+        if self.directorio_temporal is not None:
+            self.directorio_temporal.cleanup()
+            self.directorio_temporal = None
 
     def __str__(self):
         return f"{self.nombrecancion} - {self.uploadercancion} ({self.duration // 60}:{self.duration % 60:02d})"
@@ -49,13 +56,12 @@ class QueueHandler:
 
     async def play_cancion(self, cancion: Cancion):
         ffmpeg_opts = {
-            "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-            #"options": "-vn"
             'options': '-vn -b:a 256k -bufsize 3072k -ar 48000 -af silenceremove=1:0:-50dB'
         }
         if self.voice_channel is None:
             await self.ctx.message.add_reaction("❌")
             await self.ctx.send("Necesitas estar en un canal de voz para usar este comando")
+            cancion.cleanup()
             return
 
         if self.ctx.voice_client is None:
@@ -64,7 +70,7 @@ class QueueHandler:
         if self.ctx.voice_client.is_playing():
             self.ctx.voice_client.stop()
 
-        fuente = discord.FFmpegPCMAudio(cancion.urlffmpeg, **ffmpeg_opts)
+        fuente = discord.FFmpegPCMAudio(cancion.ruta_audio, **ffmpeg_opts)
         fuente_volume = discord.PCMVolumeTransformer(fuente, volume=self.volume if hasattr(self, 'volume') else 0.5)
         voice_client = self.ctx.voice_client or await self.voice_channel.connect()
 
@@ -73,6 +79,7 @@ class QueueHandler:
         def after_playing(error):
             if error:
                 print(f"Error al reproducir: {error}")
+            cancion.cleanup()
             asyncio.run_coroutine_threadsafe(self.play_next(), self.ctx.bot.loop)
 
         voice_client.play(fuente_volume, after=after_playing)
@@ -108,6 +115,8 @@ class QueueHandler:
         await self.play_next()
 
     def stop(self):
+        for cancion in self.queue:
+            cancion.cleanup()
         self.queue.clear()
         self.current_song = None
         self.now_playing = None
@@ -117,6 +126,8 @@ class QueueHandler:
             self.voice_client = None
 
     def clear_queue(self):
+        for cancion in self.queue:
+            cancion.cleanup()
         self.queue.clear()
         self.current_song = None
         self.now_playing = None

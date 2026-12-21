@@ -93,14 +93,12 @@ async def setup(bot):
             return
 
         # Instancia la query con el argumento proporcionado
-        query = "ytsearch:" + arg
-        use_direct_url = False
+        query = "ytsearch1:" + arg
 
         # Si el argumento es una URL de Youtube, usarla directamente
         if regex.match(constantes.YT_REGEX, arg) or regex.match(constantes.YTMUSIC_REGEX, arg):
             print("URL de Youtube/YTMusic detectada, usando URL directamente...")
             query = arg
-            use_direct_url = True
 
         # Si el argumento es una URL de Spotify, se modifica la query para buscarla en YouTube
         elif regex.match(constantes.SPOTIFY_REGEX, arg):
@@ -112,9 +110,47 @@ async def setup(bot):
                 return
             titulo_cancion = datos["titulo"]
             autor_cancion = datos["artista"]
-            query = f"ytsearch: {titulo_cancion} {autor_cancion}"
+            query = f"ytsearch1:{titulo_cancion} {autor_cancion}"
 
-        # Se instancia instancia la cola de canciones
+        if ctx.author.voice is None:
+            await ctx.send("Necesitas estar en un canal de voz para usar este comando")
+            return
+
+        try:
+            primera_cancion, ruta_audio, directorio_temporal = (
+                await yt_handler.descargar_ytdlp_async(
+                    query, yt_handler.ytdlp_opts(noplaylist=True)
+                )
+            )
+
+            # Se prepara el objeto de la canción a reproducir
+            autor_cancion = primera_cancion.get("uploader", "Unknown")
+            titulo_cancion = primera_cancion.get("title", "Untitled")
+            thumbnail_cancion = primera_cancion.get("thumbnail", "No thumbnail")
+            url_cancion = (
+                primera_cancion.get("original_url")
+                or primera_cancion.get("webpage_url")
+                or arg
+            )
+            duracion_cancion = primera_cancion.get("duration", 0)
+            requester = ctx.author.name
+            cancion = queuehandler.Cancion(
+                nombrecancion=titulo_cancion,
+                uploadercancion=autor_cancion,
+                thumbnail=thumbnail_cancion,
+                urlcancion=url_cancion,
+                ruta_audio=ruta_audio,
+                duration=duracion_cancion,
+                requester=requester,
+                directorio_temporal=directorio_temporal,
+            )
+
+        except (yt_handler.YTError, OSError) as e:
+            await ctx.send(f"Error al buscar o descargar la canción: {e}")
+            return
+
+        # Conectar después de terminar la descarga evita una conexión de voz
+        # mientras yt-dlp todavía está resolviendo o descargando el audio.
         try:
             guild_id = ctx.guild.id
             if guild_id not in queues:
@@ -131,46 +167,14 @@ async def setup(bot):
             queue = queues[guild_id]
             queue.voice_client = ctx.voice_client or await ctx.author.voice.channel.connect()
         except Exception as e:
+            cancion.cleanup()
             await ctx.send(f"Error al conectar al canal de voz: {e}")
             return
 
-        try:
-            resultados = await yt_handler.buscador_ytdlp_async(query, yt_handler.ytdlp_opts(playlist=False))
-             # Manejar los resultados de manera diferente si es URL directa o búsqueda
-            if use_direct_url:
-                primera_cancion = resultados  # Para URLs directas, el resultado está en el nivel superior
-            else:
-                canciones = resultados.get("entries", [])
-                if resultados is None or len(canciones) == 0:
-                    await ctx.send("No se encontraron resultados.")
-                    return
-                primera_cancion = canciones[0]
-
-            # Se prepara el objeto de la canción a reproducir
-            autor_cancion = primera_cancion.get("uploader", "Unknown")
-            titulo_cancion = primera_cancion.get("title", "Untitled")
-            thumbnail_cancion = primera_cancion.get("thumbnail", "No thumbnail")
-            url_cancion = primera_cancion["original_url"]
-            url_ytdlp = primera_cancion['url']
-            duracion_cancion = primera_cancion.get("duration", 0)
-            requester = ctx.author.name
-            cancion = queuehandler.Cancion(
-                nombrecancion=titulo_cancion,
-                uploadercancion=autor_cancion,
-                thumbnail=thumbnail_cancion,
-                urlcancion=url_cancion,
-                urlytdlp=url_ytdlp,
-                duration=duracion_cancion,
-                requester=requester,
-            )
-
-            # Se añade el objeto de canción a la cola
-            queue.add_cancion(cancion)
-            await ctx.send(f"Se ha añadido la canción a la cola: {cancion}")
-            await ctx.message.add_reaction("✅")
-
-        except yt_handler.YTError as e:
-            await ctx.send(f"Error al buscar la canción: {e}")
+        # Se añade el objeto de canción a la cola
+        queue.add_cancion(cancion)
+        await ctx.send(f"Se ha añadido la canción a la cola: {cancion}")
+        await ctx.message.add_reaction("✅")
 
     @bot.command(name="skip", aliases=["saltar"])
     async def skip_music(ctx):
@@ -294,13 +298,14 @@ async def setup(bot):
                     reaction, user = await bot.wait_for('reaction_add', timeout=60.0, check=check)
                     indice = emojis_numeros.index(str(reaction.emoji))
                     item = resultados_limitados[indice]
-                    artist = item.get('art', '').replace(' ', '-').lower().replace(':', '')
-                    url = item.get('url', '')
                     img = item.get('img', '')
                     song_title = item.get('txt', 'N/A')
                     artist_display = item.get('art', 'N/A')
 
-                    link_cancion = f"https://www.letras.com/{artist}/{url}/"
+                    link_cancion = lyricshandler.GenerarLinkCancion(item)
+                    if link_cancion is None:
+                        await ctx.send(f"No se pudo encontrar la letra para: {song_title} de {artist_display}")
+                        return
                     letra = lyricshandler.GenerarLetraCancion(link_cancion)
 
                     if letra is None:

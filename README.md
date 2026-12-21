@@ -47,6 +47,8 @@ Repositorio re escritura de codigo para el bot Botcchi escrito en python. Sin de
    ![1747776234491](image/README/1747776234491.png)
 
    *nota: BOT_SERVIDORES_PERMITIDOS es un array de las guild ID de cada server separado por coma. Ej: BOT_SERVIDORES_PERMITIDOS=11111,22222,3333,4444
+   *nota: YTDLP_USE_COOKIES=false usa el flujo sin cookies de YouTube; actívalo solo si necesitas autenticar la extracción.
+   *nota: LETRAS_USER_AGENT define el User-Agent usado para solicitar letras a Letras.com.
 6. Levanta el bot
 
    ```
