@@ -1,6 +1,7 @@
 import yt_dlp
 import asyncio
 import os
+import shutil
 import tempfile
 from os import getenv
 from dotenv import load_dotenv
@@ -8,6 +9,11 @@ load_dotenv()
 
 COOKIES_FILE = getenv("COOKIES_FILE")
 COOKIE_BROWSER = getenv("COOKIE_BROWSER") or getenv("COOKIES_BROWSER")
+DENO_PATH = getenv("YTDLP_DENO_PATH") or shutil.which("deno")
+if not DENO_PATH:
+    deno_in_home = os.path.expanduser("~/.deno/bin/deno")
+    if os.path.isfile(deno_in_home) and os.access(deno_in_home, os.X_OK):
+        DENO_PATH = deno_in_home
 USE_COOKIES = getenv("YTDLP_USE_COOKIES", "false").strip().lower() in {
     "1", "true", "yes"
 }
@@ -76,6 +82,9 @@ def ytdlp_opts(noplaylist: bool = True):
         "youtube_include_dash_manifest": False,
         "youtubeinclude_hls_manifest": False,
     }
+
+    if DENO_PATH:
+        opts["js_runtimes"] = {"deno": {"path": DENO_PATH}}
 
     if USE_COOKIES:
         if COOKIES_FILE and os.path.isfile(COOKIES_FILE):

@@ -48,6 +48,8 @@ Repositorio re escritura de codigo para el bot Botcchi escrito en python. Sin de
 
    *nota: BOT_SERVIDORES_PERMITIDOS es un array de las guild ID de cada server separado por coma. Ej: BOT_SERVIDORES_PERMITIDOS=11111,22222,3333,4444
    *nota: YTDLP_USE_COOKIES=false usa el flujo sin cookies de YouTube; actívalo solo si necesitas autenticar la extracción.
+   *nota: yt-dlp necesita un runtime JavaScript para YouTube. Instala Deno; si no está en el `PATH` del proceso del bot, configura `YTDLP_DENO_PATH` con la ruta al ejecutable. `yt-dlp-ejs` instala los componentes que yt-dlp necesita para resolver desafíos JavaScript.
+   *nota: YTDLP_USE_COOKIES=true activa `COOKIES_FILE` o `COOKIES_BROWSER`; usa cookies vigentes exportadas desde una sesión iniciada, sin compartir el archivo.
    *nota: LETRAS_USER_AGENT define el User-Agent usado para solicitar letras a Letras.com.
 6. Levanta el bot
 
